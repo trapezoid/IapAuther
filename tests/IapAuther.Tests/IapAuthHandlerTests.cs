@@ -148,4 +148,111 @@ public sealed class IapAuthHandlerTests
         var ex = await Assert.ThrowsAsync<AuthException>(() => client.GetAsync("https://example.invalid/mcp"));
         Assert.Contains("Obtaining IAP token failed", ex.Message);
     }
+
+    [Fact]
+    public async Task AttachesExtraHeadersAndReplaysThemOn401Retry()
+    {
+        var seenTenants = new List<string?>();
+        var seenApiKeys = new List<string?>();
+        var seenAuths = new List<string?>();
+        var seenProxies = new List<string?>();
+
+        var inner = new StubHttpHandler((req, attempt) =>
+        {
+            seenTenants.Add(req.Headers.TryGetValues("X-Tenant-Id", out var t) ? string.Join(",", t) : null);
+            seenApiKeys.Add(req.Headers.TryGetValues("X-Api-Key", out var k) ? string.Join(",", k) : null);
+            seenAuths.Add(req.Headers.TryGetValues("Authorization", out var a) ? string.Join(",", a) : null);
+            seenProxies.Add(req.Headers.ProxyAuthorization?.ToString());
+
+            if (attempt == 1)
+            {
+                var unauth = new HttpResponseMessage(HttpStatusCode.Unauthorized)
+                {
+                    Content = new StringContent("Invalid IAP credentials"),
+                };
+                unauth.Headers.TryAddWithoutValidation(IapClassifier.GeneratedResponseHeader, "true");
+                return Task.FromResult(unauth);
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+        });
+
+        var cached = new CachedTokenSource(
+            new StubTokenSource(_ => ValueTask.FromResult(CachedTokenSourceTests.MakeJwt(DateTimeOffset.UtcNow.AddHours(1)))),
+            TimeSpan.FromMinutes(5));
+
+        var extraHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["X-Tenant-Id"] = "team-a",
+            ["X-Api-Key"] = "secret-key",
+            ["Proxy-Authorization"] = "Bearer should-be-ignored",
+        };
+
+        using var client = new HttpClient(new IapAuthHandler(
+            cached,
+            "aud",
+            downstreamAuth: "Bearer downstream-token",
+            innerHandler: inner,
+            extraHeaders: extraHeaders));
+
+        using var resp = await client.PostAsync(
+            "https://example.invalid/mcp",
+            new StringContent("""{"id":1}""", Encoding.UTF8, "application/json"));
+
+        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+        Assert.Equal(2, inner.Attempts);
+        Assert.Equal(["team-a", "team-a"], seenTenants);
+        Assert.Equal(["secret-key", "secret-key"], seenApiKeys);
+        Assert.Equal(["Bearer downstream-token", "Bearer downstream-token"], seenAuths);
+        Assert.All(seenProxies, p =>
+        {
+            Assert.NotNull(p);
+            Assert.StartsWith("Bearer ey", p);
+            Assert.DoesNotContain("should-be-ignored", p);
+        });
+    }
+
+    [Fact]
+    public async Task ExtraHeadersReplaceExistingRequestHeadersAndSupportAuthorization()
+    {
+        string[]? gotCustomValues = null;
+        string? gotAuth = null;
+        string? gotContentLanguage = null;
+
+        var inner = new StubHttpHandler((req, _) =>
+        {
+            gotCustomValues = req.Headers.TryGetValues("X-Custom", out var vals) ? vals.ToArray() : null;
+            gotAuth = req.Headers.TryGetValues("Authorization", out var a) ? a.SingleOrDefault() : null;
+            gotContentLanguage = req.Content?.Headers.TryGetValues("Content-Language", out var cl) == true
+                ? cl.SingleOrDefault()
+                : null;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+        });
+
+        var cached = new CachedTokenSource(
+            new StubTokenSource(_ => ValueTask.FromResult(CachedTokenSourceTests.MakeJwt(DateTimeOffset.UtcNow.AddHours(1)))),
+            TimeSpan.FromMinutes(5));
+
+        var extraHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["X-Custom"] = "override-value",
+            ["Authorization"] = "Bearer from-extra-header",
+            ["Content-Language"] = "ja",
+        };
+
+        using var client = new HttpClient(new IapAuthHandler(cached, "aud", innerHandler: inner, extraHeaders: extraHeaders));
+        using var req = new HttpRequestMessage(HttpMethod.Post, "https://example.invalid/mcp")
+        {
+            Content = new StringContent("{}", Encoding.UTF8, "application/json"),
+        };
+        req.Headers.TryAddWithoutValidation("X-Custom", "original-value");
+        req.Content.Headers.TryAddWithoutValidation("Content-Language", "en");
+
+        using var resp = await client.SendAsync(req);
+
+        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+        Assert.NotNull(gotCustomValues);
+        Assert.Equal(["override-value"], gotCustomValues);
+        Assert.Equal("Bearer from-extra-header", gotAuth);
+        Assert.Equal("ja", gotContentLanguage);
+    }
 }

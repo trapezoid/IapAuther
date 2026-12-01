@@ -9,6 +9,7 @@ internal sealed class IapAuthHandler : DelegatingHandler
     private readonly CachedTokenSource _source;
     private readonly string _audience;
     private readonly string? _downstreamAuth;
+    private readonly Dictionary<string, string>? _extraHeaders;
     private readonly StderrLogger _logger;
 
     public IapAuthHandler(
@@ -16,12 +17,27 @@ internal sealed class IapAuthHandler : DelegatingHandler
         string audience,
         string? downstreamAuth = null,
         StderrLogger? logger = null,
-        HttpMessageHandler? innerHandler = null)
+        HttpMessageHandler? innerHandler = null,
+        IReadOnlyDictionary<string, string>? extraHeaders = null)
         : base(innerHandler ?? CreateDefaultInnerHandler())
     {
         _source = source;
         _audience = audience;
         _downstreamAuth = downstreamAuth;
+        if (extraHeaders is { Count: > 0 })
+        {
+            var copy = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (name, value) in extraHeaders)
+            {
+                if (string.Equals(name, "Proxy-Authorization", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                copy[name] = value;
+            }
+
+            _extraHeaders = copy.Count > 0 ? copy : null;
+        }
         _logger = logger ?? new StderrLogger(AppLogLevel.Warn);
     }
 
@@ -74,7 +90,7 @@ internal sealed class IapAuthHandler : DelegatingHandler
         string? contentType,
         CancellationToken cancellationToken)
     {
-        using var cloned = CloneRequest(original, bodyBytes, contentType);
+        using var cloned = CloneRequest(original, bodyBytes, contentType, _extraHeaders);
 
         string token;
         try
@@ -87,9 +103,21 @@ internal sealed class IapAuthHandler : DelegatingHandler
         }
 
         cloned.Headers.ProxyAuthorization = new AuthenticationHeaderValue("Bearer", token);
-        if (!string.IsNullOrEmpty(_downstreamAuth))
+        if (!string.IsNullOrEmpty(_downstreamAuth) &&
+            (_extraHeaders is null || !_extraHeaders.ContainsKey("Authorization")))
         {
             cloned.Headers.TryAddWithoutValidation("Authorization", _downstreamAuth);
+        }
+
+        if (_extraHeaders is not null)
+        {
+            foreach (var (name, value) in _extraHeaders)
+            {
+                if (!cloned.Headers.TryAddWithoutValidation(name, value) && cloned.Content is not null)
+                {
+                    cloned.Content.Headers.TryAddWithoutValidation(name, value);
+                }
+            }
         }
 
         return await base.SendAsync(cloned, cancellationToken).ConfigureAwait(false);
@@ -98,7 +126,8 @@ internal sealed class IapAuthHandler : DelegatingHandler
     private static HttpRequestMessage CloneRequest(
         HttpRequestMessage original,
         byte[]? bodyBytes,
-        string? contentType)
+        string? contentType,
+        Dictionary<string, string>? extraHeaders)
     {
         var clone = new HttpRequestMessage(original.Method, original.RequestUri)
         {
@@ -109,7 +138,8 @@ internal sealed class IapAuthHandler : DelegatingHandler
         foreach (var header in original.Headers)
         {
             if (string.Equals(header.Key, "Proxy-Authorization", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(header.Key, "Authorization", StringComparison.OrdinalIgnoreCase))
+                string.Equals(header.Key, "Authorization", StringComparison.OrdinalIgnoreCase) ||
+                (extraHeaders is not null && extraHeaders.ContainsKey(header.Key)))
             {
                 continue;
             }
@@ -123,10 +153,16 @@ internal sealed class IapAuthHandler : DelegatingHandler
             {
                 foreach (var header in original.Content.Headers)
                 {
+                    if (extraHeaders is not null && extraHeaders.ContainsKey(header.Key))
+                    {
+                        continue;
+                    }
                     content.Headers.TryAddWithoutValidation(header.Key, header.Value);
                 }
             }
-            if (!string.IsNullOrEmpty(contentType) && content.Headers.ContentType is null)
+            if (!string.IsNullOrEmpty(contentType) &&
+                content.Headers.ContentType is null &&
+                (extraHeaders is null || !extraHeaders.ContainsKey("Content-Type")))
             {
                 content.Headers.TryAddWithoutValidation("Content-Type", contentType);
             }

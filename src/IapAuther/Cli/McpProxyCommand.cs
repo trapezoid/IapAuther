@@ -8,13 +8,18 @@ namespace IapAuther.Cli;
 
 internal static class McpProxyCommand
 {
-    public static Command Create(TextWriter? output = null, TextWriter? error = null)
+    public static Command Create(
+        TextWriter? output = null,
+        TextWriter? error = null,
+        Stream? inputStream = null,
+        Stream? outputStream = null)
     {
         var command = new Command("mcp-proxy", "Bridge a stdio MCP client to an IAP-protected HTTP MCP server using the MCP C# SDK.");
 
         var authOptions = new SharedAuthOptions();
         authOptions.AddTo(command);
 
+        var headerOption = HeaderParser.CreateOption();
         var downstreamAuthOption = new Option<string?>("--downstream-auth")
         {
             Description = "Value forwarded as the upstream Authorization header; supports env:VAR_NAME indirection.",
@@ -40,6 +45,7 @@ internal static class McpProxyCommand
             Description = "Full URL of the IAP-protected HTTP MCP endpoint.",
         };
 
+        command.Add(headerOption);
         command.Add(downstreamAuthOption);
         command.Add(refreshMarginOption);
         command.Add(timeoutOption);
@@ -60,6 +66,12 @@ internal static class McpProxyCommand
             if (!SharedAuthOptions.TryParseHttpUrl(upstreamRaw, out var upstreamUri) || upstreamUri is null)
             {
                 logger!.WriteLine($"iap-auther: invalid upstream URL '{upstreamRaw}' (want e.g. https://my-mcp-xxxx.a.run.app/mcp)");
+                return ExitCodes.ConfigOrFatalError;
+            }
+
+            if (!HeaderParser.TryParse(parseResult.GetValue(headerOption), out var extraHeaders, out var headerError))
+            {
+                logger!.WriteLine($"iap-auther: {headerError}");
                 return ExitCodes.ConfigOrFatalError;
             }
 
@@ -84,7 +96,17 @@ internal static class McpProxyCommand
                 return ExitCodes.ConfigOrFatalError;
             }
 
-            if (!TryResolveDownstreamAuth(parseResult.GetValue(downstreamAuthOption), out var downstreamAuth, out var dsErr))
+            var hasHeaderAuth = extraHeaders.ContainsKey("Authorization");
+            var downstreamAuthResult = parseResult.GetResult(downstreamAuthOption);
+            var explicitDownstreamAuthPassed = downstreamAuthResult is not null && !downstreamAuthResult.Implicit;
+            if (hasHeaderAuth && explicitDownstreamAuthPassed)
+            {
+                logger!.WriteLine("iap-auther: cannot combine --downstream-auth with --header 'Authorization'");
+                return ExitCodes.ConfigOrFatalError;
+            }
+
+            string? downstreamAuth = null;
+            if (!hasHeaderAuth && !TryResolveDownstreamAuth(parseResult.GetValue(downstreamAuthOption), out downstreamAuth, out var dsErr))
             {
                 logger!.WriteLine($"iap-auther: {dsErr}");
                 return ExitCodes.ConfigOrFatalError;
@@ -122,7 +144,12 @@ internal static class McpProxyCommand
                 return ExitCodes.AuthError;
             }
 
-            using var authHandler = new IapAuthHandler(source, config!.Audience, downstreamAuth, logger);
+            using var authHandler = new IapAuthHandler(
+                source,
+                config!.Audience,
+                downstreamAuth,
+                logger,
+                extraHeaders: extraHeaders);
             using var activityHandler = new ActivityTrackingHandler(authHandler);
             using var httpClient = new HttpClient(activityHandler)
             {
@@ -137,6 +164,8 @@ internal static class McpProxyCommand
                 transportMode: transportMode,
                 timeout: timeout,
                 logger: logger,
+                inputStream: inputStream,
+                outputStream: outputStream,
                 sdkLoggerFactory: sdkLoggerFactory);
 
             Exception? runErr = null;

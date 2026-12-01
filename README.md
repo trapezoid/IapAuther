@@ -139,7 +139,7 @@ Claude Desktop 設定例:
 }
 ```
 
-Direct Cloud Run IAP (Google-managed OAuth クライアント) の場合:
+Direct Cloud Run IAP (Google-managed OAuth クライアント) で追加ヘッダを付与する場合:
 
 ```json
 {
@@ -150,12 +150,16 @@ Direct Cloud Run IAP (Google-managed OAuth クライアント) の場合:
         "mcp-proxy",
         "--credentials", "signjwt",
         "--impersonate-service-account", "mcp-caller@my-project.iam.gserviceaccount.com",
+        "-H", "X-Tenant-Id: team-a",
+        "-H", "X-Api-Key: env:UPSTREAM_API_KEY",
         "https://my-mcp-xxxx.a.run.app/mcp"
       ]
     }
   }
 }
 ```
+
+- **`-H` / `--header` による任意のヘッダ付与**: `headers` コマンドと同じ書式（`Name: Value`、複数回指定可、`env:VAR_NAME` による環境変数展開対応）で上流への全リクエスト（POST / GET / DELETE および認証リトライ時）に任意の HTTP ヘッダを付与できます。`Proxy-Authorization` は IAP トークンで自動設定されるため上書き不可、また `--downstream-auth` と `-H "Authorization: ..."` の同時指定はエラーになります。
 
 ---
 
@@ -214,7 +218,7 @@ iap-auther logout --all --token-store os --format json
 | `-l, --log-level` | `IAP_AUTHER_LOG` / `IAP_MCP_LOG` | `warn` | `debug` / `info` / `warn` / `error` |
 | `--log-output` | `IAP_AUTHER_LOG_OUTPUT` / `IAP_MCP_LOG_OUTPUT` | `stderr` | ログ・エラー・認証案内の出力先 (`stderr` / `stdout` / `both`)。`stdout` / `both` はデバッグ用途向け (`token` / `headers` / `mcp-proxy` の機械処理用 `stdout` に混ざるため通常利用時は非推奨) |
 | `-f, --format` *(token / logout)* | — | `raw` (`token`) / `text` (`logout`) | 出力形式 (`token`: `raw` / `header` / `json`、`logout`: `text` / `json`) |
-| `-H, --header` *(headers)* | — | — | 追加 HTTP ヘッダ (`Name: Value` 形式、複数指定可、`env:VAR_NAME` 参照対応) |
+| `-H, --header` *(headers / mcp-proxy)* | — | — | 追加 HTTP ヘッダ (`Name: Value` 形式、複数指定可、`env:VAR_NAME` 参照対応) |
 | `--downstream-auth` *(mcp-proxy)* | `IAP_AUTHER_DOWNSTREAM_AUTH` / `IAP_MCP_DOWNSTREAM_AUTH` | — | 上流 `Authorization` ヘッダーに転送する値 (`env:VAR_NAME` 参照対応) |
 | `--refresh-margin` *(mcp-proxy)* | `IAP_AUTHER_REFRESH_MARGIN` / `IAP_MCP_REFRESH_MARGIN` | `5m` | 有効期限の指定時間前にトークンを更新 |
 | `--timeout` *(mcp-proxy)* | `IAP_AUTHER_TIMEOUT` / `IAP_MCP_TIMEOUT` | `120s` | JSON レスポンスの全体タイムアウト / SSE ストリームのアイドルタイムアウト |

@@ -1,9 +1,18 @@
+using System.Collections.Concurrent;
 using System.CommandLine;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using IapAuther.Auth;
 using IapAuther.Cli;
 using IapAuther.Logging;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace IapAuther.Tests;
 
@@ -258,6 +267,259 @@ public sealed class CliEndToEndTests : IDisposable
         Assert.Equal(ExitCodes.ConfigOrFatalError, exitCode);
         Assert.Equal(string.Empty, outWriter.ToString());
         Assert.Contains("unknown --log-output 'invalid'", errWriter.ToString());
+    }
+
+    [Theory]
+    [InlineData("MissingColon", "expected 'Name: Value'")]
+    [InlineData(": no-name", "expected 'Name: Value'")]
+    [InlineData("Bad Name: value", "invalid header name")]
+    [InlineData("proxy-authorization: Bearer override", "cannot override 'Proxy-Authorization'")]
+    [InlineData("X-Inject: line1\nline2", "invalid control characters")]
+    [InlineData("X-EmptyEnv: env:", "empty 'env:' reference")]
+    public async Task McpProxyCommand_RejectsInvalidHeaders(string headerArg, string expectedError)
+    {
+        using var outWriter = new StringWriter();
+        using var errWriter = new StringWriter();
+
+        var exitCode = await Program.RunAsync(
+            [
+                "mcp-proxy",
+                "--credentials", "signjwt",
+                "--credential-file", _tempKeyPath,
+                "-H", headerArg,
+                "https://mcp.example.com/mcp",
+            ],
+            outWriter,
+            errWriter);
+
+        Assert.Equal(ExitCodes.ConfigOrFatalError, exitCode);
+        Assert.Equal(string.Empty, outWriter.ToString());
+        Assert.Contains(expectedError, errWriter.ToString());
+    }
+
+    [Fact]
+    public async Task McpProxyCommand_RejectsMissingEnvVarInHeader()
+    {
+        const string envName = "IAP_AUTHER_TEST_MCP_MISSING_HEADER_VAR";
+        var original = Environment.GetEnvironmentVariable(envName);
+        try
+        {
+            Environment.SetEnvironmentVariable(envName, null);
+            using var outWriter = new StringWriter();
+            using var errWriter = new StringWriter();
+
+            var exitCode = await Program.RunAsync(
+                [
+                    "mcp-proxy",
+                    "--credentials", "signjwt",
+                    "--credential-file", _tempKeyPath,
+                    "-H", $"X-Api-Key: env:{envName}",
+                    "https://mcp.example.com/mcp",
+                ],
+                outWriter,
+                errWriter);
+
+            Assert.Equal(ExitCodes.ConfigOrFatalError, exitCode);
+            Assert.Equal(string.Empty, outWriter.ToString());
+            Assert.Contains($"env:{envName}", errWriter.ToString());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(envName, original);
+        }
+    }
+
+    [Fact]
+    public async Task McpProxyCommand_RejectsConflictingDownstreamAuthAndAuthorizationHeader()
+    {
+        using var outWriter = new StringWriter();
+        using var errWriter = new StringWriter();
+
+        var exitCode = await Program.RunAsync(
+            [
+                "mcp-proxy",
+                "--credentials", "signjwt",
+                "--credential-file", _tempKeyPath,
+                "--downstream-auth", "Bearer from-flag",
+                "-H", "Authorization: Bearer from-header",
+                "https://mcp.example.com/mcp",
+            ],
+            outWriter,
+            errWriter);
+
+        Assert.Equal(ExitCodes.ConfigOrFatalError, exitCode);
+        Assert.Equal(string.Empty, outWriter.ToString());
+        Assert.Contains("cannot combine --downstream-auth with --header 'Authorization'", errWriter.ToString());
+    }
+
+    [Fact]
+    public async Task McpProxyCommand_ForwardsExtraHeadersAndEnvIndirectionOnAllRequests()
+    {
+        const string apiKeyEnv = "IAP_AUTHER_TEST_MCP_API_KEY";
+        var origApiKey = Environment.GetEnvironmentVariable(apiKeyEnv);
+        var origDownstream = Environment.GetEnvironmentVariable("IAP_AUTHER_DOWNSTREAM_AUTH");
+        try
+        {
+            Environment.SetEnvironmentVariable(apiKeyEnv, "secret-api-key-42");
+            // Explicit -H Authorization should cleanly override implicit env default.
+            Environment.SetEnvironmentVariable("IAP_AUTHER_DOWNSTREAM_AUTH", "Bearer from-env-default");
+
+            var capturedRequests = new ConcurrentQueue<(string Method, string? ProxyAuth, string? Auth, string? Tenant, string? ApiKey)>();
+            await using var server = await StartEchoMcpServerAsync((ctx, method) =>
+            {
+                capturedRequests.Enqueue((
+                    ctx.Request.Method,
+                    ctx.Request.Headers.ProxyAuthorization.ToString(),
+                    ctx.Request.Headers.Authorization.ToString(),
+                    ctx.Request.Headers["X-Tenant-Id"].ToString(),
+                    ctx.Request.Headers["X-Api-Key"].ToString()));
+            });
+
+            var baseUrl = server.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First();
+
+            using var input = new MemoryStream(Encoding.UTF8.GetBytes(
+                """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}""" + "\n" +
+                """{"jsonrpc":"2.0","method":"notifications/initialized"}""" + "\n" +
+                """{"jsonrpc":"2.0","id":2,"method":"tools/list"}""" + "\n"));
+            using var output = new MemoryStream();
+            using var outWriter = new StringWriter();
+            using var errWriter = new StringWriter();
+
+            var root = new RootCommand();
+            root.Add(McpProxyCommand.Create(outWriter, errWriter, input, output));
+            var exitCode = await root.Parse([
+                "mcp-proxy",
+                "--credentials", "signjwt",
+                "--credential-file", _tempKeyPath,
+                "--timeout", "5s",
+                "-H", "X-Tenant-Id: team-a",
+                "--header", "x-tenant-id: team-b",
+                "-H", $"X-Api-Key: env:{apiKeyEnv}",
+                "-H", "Authorization: Bearer from-cli-header",
+                baseUrl + "/mcp",
+            ]).InvokeAsync(new InvocationConfiguration { Output = outWriter, Error = errWriter });
+
+            Assert.True(exitCode == ExitCodes.Ok, $"Expected exit 0, got {exitCode}. Stderr: {errWriter}");
+
+            var responseLines = Encoding.UTF8.GetString(output.ToArray())
+                .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            Assert.Equal(2, responseLines.Length);
+
+            var requests = capturedRequests.ToArray();
+            Assert.Contains(requests, r => r.Method == HttpMethods.Post);
+            Assert.Contains(requests, r => r.Method == HttpMethods.Delete);
+            Assert.All(requests, r =>
+            {
+                Assert.NotNull(r.ProxyAuth);
+                Assert.StartsWith("Bearer ", r.ProxyAuth);
+                var claims = JwtUtils.ExtractClaims(r.ProxyAuth["Bearer ".Length..]);
+                Assert.Equal(baseUrl + "/mcp", claims.Audience);
+                Assert.Equal("Bearer from-cli-header", r.Auth);
+                Assert.Equal("team-b", r.Tenant);
+                Assert.Equal("secret-api-key-42", r.ApiKey);
+            });
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(apiKeyEnv, origApiKey);
+            Environment.SetEnvironmentVariable("IAP_AUTHER_DOWNSTREAM_AUTH", origDownstream);
+        }
+    }
+
+    [Fact]
+    public async Task McpProxyCommand_CombinesDownstreamAuthWithOtherExtraHeaders()
+    {
+        var capturedRequests = new ConcurrentQueue<(string? Auth, string? Tenant)>();
+        await using var server = await StartEchoMcpServerAsync((ctx, _) =>
+        {
+            capturedRequests.Enqueue((
+                ctx.Request.Headers.Authorization.ToString(),
+                ctx.Request.Headers["X-Tenant-Id"].ToString()));
+        });
+
+        var baseUrl = server.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First();
+
+        using var input = new MemoryStream(Encoding.UTF8.GetBytes(
+            """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}""" + "\n"));
+        using var output = new MemoryStream();
+        using var outWriter = new StringWriter();
+        using var errWriter = new StringWriter();
+
+        var root = new RootCommand();
+        root.Add(McpProxyCommand.Create(outWriter, errWriter, input, output));
+        var exitCode = await root.Parse([
+            "mcp-proxy",
+            "--credentials", "signjwt",
+            "--credential-file", _tempKeyPath,
+            "--timeout", "5s",
+            "--downstream-auth", "Bearer downstream-secret",
+            "-H", "X-Tenant-Id: tenant-1",
+            baseUrl + "/mcp",
+        ]).InvokeAsync(new InvocationConfiguration { Output = outWriter, Error = errWriter });
+
+        Assert.True(exitCode == ExitCodes.Ok, $"Expected exit 0, got {exitCode}. Stderr: {errWriter}");
+        var requests = capturedRequests.ToArray();
+        Assert.NotEmpty(requests);
+        Assert.All(requests, r =>
+        {
+            Assert.Equal("Bearer downstream-secret", r.Auth);
+            Assert.Equal("tenant-1", r.Tenant);
+        });
+    }
+
+    private static async Task<WebApplication> StartEchoMcpServerAsync(Action<HttpContext, string?> onRequest)
+    {
+        var builder = WebApplication.CreateBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+
+        var app = builder.Build();
+        app.Run(async ctx =>
+        {
+            if (HttpMethods.IsGet(ctx.Request.Method))
+            {
+                onRequest(ctx, null);
+                ctx.Response.StatusCode = StatusCodes.Status405MethodNotAllowed;
+                return;
+            }
+
+            if (HttpMethods.IsDelete(ctx.Request.Method))
+            {
+                onRequest(ctx, null);
+                ctx.Response.StatusCode = StatusCodes.Status204NoContent;
+                return;
+            }
+
+            using var reader = new StreamReader(ctx.Request.Body);
+            var body = await reader.ReadToEndAsync();
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            var method = root.TryGetProperty("method", out var mp) ? mp.GetString() : null;
+            onRequest(ctx, method);
+
+            if (!root.TryGetProperty("id", out var idProp))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status202Accepted;
+                return;
+            }
+
+            string result;
+            if (method == "initialize")
+            {
+                ctx.Response.Headers["Mcp-Session-Id"] = "sess-cli-test";
+                result = """{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"echo","version":"1"}}""";
+            }
+            else
+            {
+                result = JsonSerializer.Serialize(new { echoedMethod = method });
+            }
+
+            ctx.Response.ContentType = "application/json";
+            await ctx.Response.WriteAsync($"{{\"jsonrpc\":\"2.0\",\"id\":{idProp.GetRawText()},\"result\":{result}}}");
+        });
+
+        await app.StartAsync();
+        return app;
     }
 
     [Fact]
