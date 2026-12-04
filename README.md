@@ -186,7 +186,7 @@ iap-auther logout --all --token-store os --format json
 <summary>OS 標準ツールで手動確認・削除する場合の格納キー仕様</summary>
 
 - **Windows (資格情報マネージャー)**: 汎用資格情報 `TargetName = iap-auther:oauth-refresh-token:<CLIENT_ID>`（`cmdkey /list` や コントロールパネルで確認可）
-- **macOS (Keychain)**: 汎用パスワード `service = iap-auther`, `account = <CLIENT_ID>`（`security find-generic-password -s iap-auther` / キーチェーンアクセスで確認可）
+- **macOS (Keychain)**: 汎用パスワード `service = iap-auther`, `account = <CLIENT_ID>`（`security find-generic-password -s iap-auther` / キーチェーンアクセスで確認可）。`dotnet tool` の ad-hoc 署名バイナリで読み取りのたびに許可ダイアログが出るのを防ぐため、「すべてのアプリケーションにこの項目へのアクセスを許可」ACL（`security add-generic-password -A` 相当）で作成・更新します。旧バージョンで作成済みの項目が残っている場合は `iap-auther logout --all`（または `iap-auther logout --oauth-client-id <CLIENT_ID>`）後に再認証すると新しい ACL で再作成されます。
 - **Linux (Secret Service / GNOME Keyring 等)**: 属性 `application=iap-auther`, `account=<CLIENT_ID>`, `xdg:schema=org.iapauther.OAuthRefreshToken`（`secret-tool search application iap-auther xdg:schema org.iapauther.OAuthRefreshToken` で確認可）
 - **ファイルストア (`--token-store file` / フォールバック)**: `refresh-token-<CLIENT_ID>`（Windows は `.dpapi` 拡張子）
 

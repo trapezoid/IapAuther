@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Runtime.Versioning;
 using IapAuther.Auth;
 
 namespace IapAuther.Tests;
@@ -53,6 +55,11 @@ public sealed class CredentialStoreIntegrationTests : IDisposable
             var defaultBackend = new MacOSKeychainStore(serviceName: serviceName);
             var defaultOther = new MacOSKeychainStore(serviceName: $"{serviceName}-other");
             await ExerciseBackendAndCoordinatorAsync(defaultBackend, clientA, clientB, requireAvailable: RequireOsStoreTests, defaultOther);
+            await VerifyMacOSKeychainCrossProcessAccessAsync(
+                serviceName: $"{serviceName}-acl",
+                clientId: clientA,
+                keychainPath: null,
+                requireAvailable: RequireOsStoreTests);
 
             var explicitKeychain = Environment.GetEnvironmentVariable("IAP_AUTHER_TEST_MACOS_KEYCHAIN");
             if (!string.IsNullOrWhiteSpace(explicitKeychain))
@@ -60,6 +67,11 @@ public sealed class CredentialStoreIntegrationTests : IDisposable
                 var explicitBackend = new MacOSKeychainStore(serviceName: $"{serviceName}-explicit", keychainPath: explicitKeychain);
                 var explicitOther = new MacOSKeychainStore(serviceName: $"{serviceName}-explicit-other", keychainPath: explicitKeychain);
                 await ExerciseBackendAndCoordinatorAsync(explicitBackend, clientA, clientB, requireAvailable: true, explicitOther);
+                await VerifyMacOSKeychainCrossProcessAccessAsync(
+                    serviceName: $"{serviceName}-explicit-acl",
+                    clientId: clientA,
+                    keychainPath: explicitKeychain,
+                    requireAvailable: true);
             }
 
             // Verify missing explicit keychain cleanly reports unavailability without prompting.
@@ -162,6 +174,124 @@ public sealed class CredentialStoreIntegrationTests : IDisposable
                 // Best-effort cleanup of test entries.
             }
         }
+    }
+
+    [SupportedOSPlatform("macos")]
+    private static async Task VerifyMacOSKeychainCrossProcessAccessAsync(
+        string serviceName,
+        string clientId,
+        string? keychainPath,
+        bool requireAvailable)
+    {
+        var store = new MacOSKeychainStore(serviceName: serviceName, keychainPath: keychainPath);
+        try
+        {
+            // 1. Newly created item must be readable by a different binary (/usr/bin/security) without prompting.
+            await store.SaveAsync(clientId, "rt-cross-process-v1");
+
+            var findArgs = new List<string> { "find-generic-password", "-s", serviceName, "-a", clientId, "-w" };
+            if (keychainPath is not null)
+            {
+                findArgs.Add(keychainPath);
+            }
+
+            var (findExit, findStdout, findStderr) = await RunSecurityCommandAsync(findArgs);
+            Assert.True(
+                findExit == 0,
+                $"Expected /usr/bin/security to read newly created Keychain item without prompt (exit={findExit}, stderr={findStderr}).");
+            Assert.Equal("rt-cross-process-v1", findStdout.TrimEnd('\r', '\n'));
+
+            // 2. Existing item created by another binary with a restrictive default ACL (without -A)
+            //    must be transparently upgraded to allow-all when overwritten via SaveAsync.
+            Assert.True(await store.DeleteAsync(clientId));
+
+            var addArgs = new List<string> { "add-generic-password", "-s", serviceName, "-a", clientId, "-w", "rt-legacy-restricted" };
+            if (keychainPath is not null)
+            {
+                addArgs.Add(keychainPath);
+            }
+
+            var (addExit, _, addStderr) = await RunSecurityCommandAsync(addArgs);
+            Assert.True(
+                addExit == 0,
+                $"Expected /usr/bin/security add-generic-password to succeed (exit={addExit}, stderr={addStderr}).");
+
+            // Confirm the legacy item created by /usr/bin/security without -A is blocked for our binary before upgrade.
+            await Assert.ThrowsAsync<CredentialStoreUnavailableException>(() => store.LoadAsync(clientId).AsTask());
+
+            await store.SaveAsync(clientId, "rt-upgraded-v2");
+            Assert.Equal("rt-upgraded-v2", await store.LoadAsync(clientId));
+
+            var (findUpgradedExit, findUpgradedStdout, findUpgradedStderr) = await RunSecurityCommandAsync(findArgs);
+            Assert.True(
+                findUpgradedExit == 0,
+                $"Expected /usr/bin/security to read upgraded Keychain item without prompt (exit={findUpgradedExit}, stderr={findUpgradedStderr}).");
+            Assert.Equal("rt-upgraded-v2", findUpgradedStdout.TrimEnd('\r', '\n'));
+        }
+        catch (CredentialStoreUnavailableException) when (!requireAvailable)
+        {
+            // Local environment does not have an unlocked macOS Keychain session.
+        }
+        finally
+        {
+            try
+            {
+                await store.DeleteAsync(clientId);
+            }
+            catch
+            {
+                // Best-effort cleanup of test entries.
+            }
+        }
+    }
+
+    private static async Task<(int ExitCode, string Stdout, string Stderr)> RunSecurityCommandAsync(IReadOnlyList<string> args)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = "/usr/bin/security",
+            UseShellExecute = false,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        foreach (var arg in args)
+        {
+            psi.ArgumentList.Add(arg);
+        }
+
+        using var process = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start /usr/bin/security.");
+        process.StandardInput.Close();
+
+        var stdoutTask = process.StandardOutput.ReadToEndAsync();
+        var stderrTask = process.StandardError.ReadToEndAsync();
+
+        using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        try
+        {
+            await process.WaitForExitAsync(timeoutCts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            try
+            {
+                process.Kill(entireProcessTree: true);
+                using var killWaitCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                await process.WaitForExitAsync(killWaitCts.Token);
+            }
+            catch
+            {
+                // Ignore cleanup error on timeout.
+            }
+
+            _ = stdoutTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            _ = stderrTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+
+            throw new TimeoutException(
+                $"/usr/bin/security {string.Join(' ', args)} timed out (likely waiting on a macOS Keychain ACL prompt).");
+        }
+
+        return (process.ExitCode, await stdoutTask, await stderrTask);
     }
 
     public void Dispose()

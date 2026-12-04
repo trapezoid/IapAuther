@@ -29,6 +29,10 @@ internal sealed class MacOSKeychainStore : IRefreshTokenStore
     // SecKeychainSetUserInteractionAllowed mutates process-wide state, so serialize operations.
     private static readonly Lock KeychainLock = new();
 
+    private static readonly Lazy<nint> SecAclAuthorizationDecrypt = new(
+        () => LoadSecurityConstant("kSecACLAuthorizationDecrypt"),
+        LazyThreadSafetyMode.PublicationOnly);
+
     private readonly string _serviceName;
     private readonly string? _keychainPath;
 
@@ -114,56 +118,61 @@ internal sealed class MacOSKeychainStore : IRefreshTokenStore
         {
             ExecuteNonInteractive(keychainRef =>
             {
-                var status = SecKeychainAddGenericPassword(
-                    keychainRef,
-                    (uint)serviceBytes.Length,
-                    serviceBytes,
-                    (uint)accountBytes.Length,
-                    accountBytes,
-                    (uint)secretBytes.Length,
-                    secretParam,
-                    nint.Zero);
-
-                if (status == ErrSecDuplicateItem)
+                var ownedDefaultKeychain = nint.Zero;
+                var targetKeychain = keychainRef;
+                if (targetKeychain == nint.Zero)
                 {
-                    status = SecKeychainFindGenericPasswordItemRef(
-                        keychainRef,
-                        (uint)serviceBytes.Length,
+                    var defaultStatus = SecKeychainCopyDefault(out ownedDefaultKeychain);
+                    if (defaultStatus != ErrSecSuccess || ownedDefaultKeychain == nint.Zero)
+                    {
+                        throw MapSecError(defaultStatus, "SecKeychainCopyDefault");
+                    }
+
+                    targetKeychain = ownedDefaultKeychain;
+                }
+
+                var accessRef = nint.Zero;
+                try
+                {
+                    accessRef = CreateAllowAllApplicationsAccess(_serviceName);
+                    var status = CreateGenericPasswordItem(
+                        targetKeychain,
+                        accessRef,
                         serviceBytes,
-                        (uint)accountBytes.Length,
                         accountBytes,
-                        nint.Zero,
-                        nint.Zero,
-                        out var itemRef);
+                        secretParam,
+                        (uint)secretBytes.Length);
+
+                    const int maxDuplicateRetries = 3;
+                    for (var attempt = 0; status == ErrSecDuplicateItem && attempt < maxDuplicateRetries; attempt++)
+                    {
+                        status = ReplaceOrUpdateExistingItem(
+                            targetKeychain,
+                            accessRef,
+                            serviceBytes,
+                            accountBytes,
+                            secretParam,
+                            (uint)secretBytes.Length);
+                    }
 
                     if (status != ErrSecSuccess)
                     {
-                        throw MapSecError(status, "SecKeychainFindGenericPassword(update)");
+                        throw MapSecError(status, "SecKeychainItemCreateFromContent");
                     }
 
-                    try
-                    {
-                        status = SecKeychainItemModifyAttributesAndData(
-                            itemRef,
-                            nint.Zero,
-                            (uint)secretBytes.Length,
-                            secretParam);
-                    }
-                    finally
-                    {
-                        if (itemRef != nint.Zero)
-                        {
-                            CFRelease(itemRef);
-                        }
-                    }
+                    return 0;
                 }
-
-                if (status != ErrSecSuccess)
+                finally
                 {
-                    throw MapSecError(status, "SecKeychainAddGenericPassword");
+                    if (accessRef != nint.Zero)
+                    {
+                        CFRelease(accessRef);
+                    }
+                    if (ownedDefaultKeychain != nint.Zero)
+                    {
+                        CFRelease(ownedDefaultKeychain);
+                    }
                 }
-
-                return 0;
             });
         }
         finally
@@ -298,6 +307,244 @@ internal sealed class MacOSKeychainStore : IRefreshTokenStore
         return new ValueTask<int>(deletedCount);
     }
 
+    private static nint CreateAllowAllApplicationsAccess(string descriptor)
+    {
+        var descriptorBytes = Encoding.UTF8.GetBytes(descriptor);
+        var descriptorParam = descriptorBytes.Length == 0 ? new byte[1] : descriptorBytes;
+        var descriptorCf = CFStringCreateWithBytes(
+            nint.Zero,
+            descriptorParam,
+            descriptorBytes.Length,
+            CfStringEncodingUtf8,
+            0);
+        if (descriptorCf == nint.Zero)
+        {
+            throw new InvalidOperationException("CFStringCreateWithBytes returned null while creating macOS Keychain access descriptor.");
+        }
+
+        var emptyTrustedApps = CFArrayCreate(nint.Zero, nint.Zero, 0, nint.Zero);
+        if (emptyTrustedApps == nint.Zero)
+        {
+            CFRelease(descriptorCf);
+            throw new InvalidOperationException("CFArrayCreate returned null while creating macOS Keychain access.");
+        }
+
+        var accessRef = nint.Zero;
+        var aclList = nint.Zero;
+        try
+        {
+            // Pass an empty trusted-application array (not NULL, which binds only to the calling
+            // binary's ad-hoc code hash) and then widen the default decrypt ACL to NULL (all apps),
+            // equivalent to `security add-generic-password -A`.
+            var status = SecAccessCreate(descriptorCf, emptyTrustedApps, out accessRef);
+            if (status != ErrSecSuccess || accessRef == nint.Zero)
+            {
+                throw MapSecError(status, "SecAccessCreate");
+            }
+
+            aclList = SecAccessCopyMatchingACLList(accessRef, SecAclAuthorizationDecrypt.Value);
+            if (aclList == nint.Zero)
+            {
+                throw new InvalidOperationException("SecAccessCopyMatchingACLList returned null for kSecACLAuthorizationDecrypt.");
+            }
+
+            var aclCount = CFArrayGetCount(aclList);
+            if (aclCount <= 0)
+            {
+                throw new InvalidOperationException("SecAccessCopyMatchingACLList returned no decrypt ACL entries.");
+            }
+
+            for (nint i = 0; i < aclCount; i++)
+            {
+                var aclRef = CFArrayGetValueAtIndex(aclList, i);
+                if (aclRef == nint.Zero)
+                {
+                    continue;
+                }
+
+                // Setting applicationList to NULL grants access to all applications in the user's
+                // session so ad-hoc signed `dotnet tool` binaries do not trigger repeated ACL prompts.
+                status = SecACLSetContents(aclRef, nint.Zero, descriptorCf, 0);
+                if (status != ErrSecSuccess)
+                {
+                    throw MapSecError(status, "SecACLSetContents");
+                }
+            }
+
+            var result = accessRef;
+            accessRef = nint.Zero;
+            return result;
+        }
+        finally
+        {
+            if (aclList != nint.Zero)
+            {
+                CFRelease(aclList);
+            }
+            if (accessRef != nint.Zero)
+            {
+                CFRelease(accessRef);
+            }
+            CFRelease(emptyTrustedApps);
+            CFRelease(descriptorCf);
+        }
+    }
+
+    private static int CreateGenericPasswordItem(
+        nint keychainRef,
+        nint accessRef,
+        byte[] serviceBytes,
+        byte[] accountBytes,
+        byte[] secretParam,
+        uint secretLength)
+    {
+        GCHandle serviceHandle = default;
+        GCHandle accountHandle = default;
+        GCHandle attributesHandle = default;
+        try
+        {
+            serviceHandle = GCHandle.Alloc(serviceBytes, GCHandleType.Pinned);
+            accountHandle = GCHandle.Alloc(accountBytes, GCHandleType.Pinned);
+            var servicePtr = serviceHandle.AddrOfPinnedObject();
+            var accountPtr = accountHandle.AddrOfPinnedObject();
+            var attributes = new[]
+            {
+                new SecKeychainAttribute
+                {
+                    Tag = MacOSKeychainNativeTypes.SecLabelItemAttr,
+                    Length = (uint)serviceBytes.Length,
+                    Data = servicePtr,
+                },
+                new SecKeychainAttribute
+                {
+                    Tag = MacOSKeychainNativeTypes.SecServiceItemAttr,
+                    Length = (uint)serviceBytes.Length,
+                    Data = servicePtr,
+                },
+                new SecKeychainAttribute
+                {
+                    Tag = MacOSKeychainNativeTypes.SecAccountItemAttr,
+                    Length = (uint)accountBytes.Length,
+                    Data = accountPtr,
+                },
+            };
+
+            attributesHandle = GCHandle.Alloc(attributes, GCHandleType.Pinned);
+            var attrList = new SecKeychainAttributeList
+            {
+                Count = (uint)attributes.Length,
+                Attr = attributesHandle.AddrOfPinnedObject(),
+            };
+
+            return SecKeychainItemCreateFromContent(
+                MacOSKeychainNativeTypes.SecGenericPasswordItemClass,
+                ref attrList,
+                secretLength,
+                secretParam,
+                keychainRef,
+                accessRef,
+                nint.Zero);
+        }
+        finally
+        {
+            if (attributesHandle.IsAllocated)
+            {
+                attributesHandle.Free();
+            }
+            if (accountHandle.IsAllocated)
+            {
+                accountHandle.Free();
+            }
+            if (serviceHandle.IsAllocated)
+            {
+                serviceHandle.Free();
+            }
+        }
+    }
+
+    private static int ReplaceOrUpdateExistingItem(
+        nint keychainRef,
+        nint accessRef,
+        byte[] serviceBytes,
+        byte[] accountBytes,
+        byte[] secretParam,
+        uint secretLength)
+    {
+        var status = SecKeychainFindGenericPasswordItemRef(
+            keychainRef,
+            (uint)serviceBytes.Length,
+            serviceBytes,
+            (uint)accountBytes.Length,
+            accountBytes,
+            nint.Zero,
+            nint.Zero,
+            out var itemRef);
+
+        if (status == ErrSecItemNotFound)
+        {
+            return CreateGenericPasswordItem(
+                keychainRef,
+                accessRef,
+                serviceBytes,
+                accountBytes,
+                secretParam,
+                secretLength);
+        }
+
+        if (status != ErrSecSuccess)
+        {
+            throw MapSecError(status, "SecKeychainFindGenericPassword(update)");
+        }
+
+        try
+        {
+            // Delete and recreate with the allow-all SecAccessRef so items created by older versions
+            // (with restrictive per-binary ACLs) are transparently upgraded on re-login or rotation.
+            var deleteStatus = SecKeychainItemDelete(itemRef);
+            if (deleteStatus == ErrSecSuccess || deleteStatus == ErrSecItemNotFound)
+            {
+                return CreateGenericPasswordItem(
+                    keychainRef,
+                    accessRef,
+                    serviceBytes,
+                    accountBytes,
+                    secretParam,
+                    secretLength);
+            }
+
+            var modifyStatus = SecKeychainItemModifyAttributesAndData(
+                itemRef,
+                nint.Zero,
+                secretLength,
+                secretParam);
+            if (modifyStatus != ErrSecSuccess)
+            {
+                throw MapSecError(modifyStatus, "SecKeychainItemModifyAttributesAndData");
+            }
+
+            return ErrSecSuccess;
+        }
+        finally
+        {
+            if (itemRef != nint.Zero)
+            {
+                CFRelease(itemRef);
+            }
+        }
+    }
+
+    private static nint LoadSecurityConstant(string symbolName)
+    {
+        var library = NativeLibrary.Load(SecurityFramework);
+        var symbolAddress = NativeLibrary.GetExport(library, symbolName);
+        var value = Marshal.ReadIntPtr(symbolAddress);
+        if (value == nint.Zero)
+        {
+            throw new InvalidOperationException($"Security.framework symbol '{symbolName}' resolved to null.");
+        }
+        return value;
+    }
+
     private T ExecuteNonInteractive<T>(Func<nint, T> action)
     {
         lock (KeychainLock)
@@ -413,6 +660,9 @@ internal sealed class MacOSKeychainStore : IRefreshTokenStore
         out nint keychain);
 
     [DllImport(SecurityFramework)]
+    private static extern int SecKeychainCopyDefault(out nint keychain);
+
+    [DllImport(SecurityFramework)]
     private static extern int SecKeychainGetStatus(nint keychain, out uint keychainStatus);
 
     [DllImport(SecurityFramework)]
@@ -422,14 +672,31 @@ internal sealed class MacOSKeychainStore : IRefreshTokenStore
     private static extern int SecKeychainSetUserInteractionAllowed(byte state);
 
     [DllImport(SecurityFramework)]
-    private static extern int SecKeychainAddGenericPassword(
-        nint keychain,
-        uint serviceNameLength,
-        byte[] serviceName,
-        uint accountNameLength,
-        byte[] accountName,
-        uint passwordLength,
-        byte[] passwordData,
+    private static extern int SecAccessCreate(
+        nint descriptor,
+        nint trustedlist,
+        out nint accessRef);
+
+    [DllImport(SecurityFramework)]
+    private static extern nint SecAccessCopyMatchingACLList(
+        nint accessRef,
+        nint authorizationTag);
+
+    [DllImport(SecurityFramework)]
+    private static extern int SecACLSetContents(
+        nint acl,
+        nint applicationList,
+        nint description,
+        ushort promptSelector);
+
+    [DllImport(SecurityFramework)]
+    private static extern int SecKeychainItemCreateFromContent(
+        uint itemClass,
+        ref SecKeychainAttributeList attrList,
+        uint length,
+        byte[] data,
+        nint keychainRef,
+        nint initialAccess,
         nint itemRef);
 
     [DllImport(SecurityFramework)]
@@ -482,6 +749,27 @@ internal sealed class MacOSKeychainStore : IRefreshTokenStore
     private static extern nint SecCopyErrorMessageString(int status, nint reserved);
 
     [DllImport(CoreFoundationFramework)]
+    private static extern nint CFStringCreateWithBytes(
+        nint alloc,
+        byte[] bytes,
+        nint numBytes,
+        uint encoding,
+        byte isExternalRepresentation);
+
+    [DllImport(CoreFoundationFramework)]
+    private static extern nint CFArrayCreate(
+        nint allocator,
+        nint values,
+        nint numValues,
+        nint callBacks);
+
+    [DllImport(CoreFoundationFramework)]
+    private static extern nint CFArrayGetCount(nint theArray);
+
+    [DllImport(CoreFoundationFramework)]
+    private static extern nint CFArrayGetValueAtIndex(nint theArray, nint idx);
+
+    [DllImport(CoreFoundationFramework)]
     private static extern nint CFStringGetLength(nint theString);
 
     [DllImport(CoreFoundationFramework)]
@@ -492,4 +780,27 @@ internal sealed class MacOSKeychainStore : IRefreshTokenStore
 
     [DllImport(CoreFoundationFramework)]
     private static extern void CFRelease(nint cf);
+}
+
+internal static class MacOSKeychainNativeTypes
+{
+    public const uint SecGenericPasswordItemClass = 0x67656E70u; // 'genp'
+    public const uint SecLabelItemAttr = 0x6C61626Cu;            // 'labl'
+    public const uint SecAccountItemAttr = 0x61636374u;          // 'acct'
+    public const uint SecServiceItemAttr = 0x73766365u;          // 'svce'
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct SecKeychainAttribute
+{
+    public uint Tag;
+    public uint Length;
+    public nint Data;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct SecKeychainAttributeList
+{
+    public uint Count;
+    public nint Attr;
 }
